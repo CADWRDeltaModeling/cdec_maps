@@ -6,7 +6,6 @@ Launch with:
 from __future__ import annotations
 
 import argparse
-import asyncio
 import logging
 import time
 from functools import lru_cache
@@ -95,9 +94,9 @@ def _shared_ui_catalog():
 def build_cdec_manager():
     """Build and return a fresh :class:`~cdec_maps.cdecuimgr.CDECDataUIManager`.
 
-    All heavy I/O (reading station metadata) happens here so that it only
-    runs once per user (the in-memory registry serves returning users without
-    re-running this function).
+    All heavy I/O (reading station metadata) happens here.  It runs once per
+    browser session, in a worker thread (see :mod:`dvue.deferred`), and creates
+    no Panel/Bokeh models.
     """
     from cdec_maps.cdecuimgr import CDECDataUIManager
 
@@ -120,19 +119,42 @@ def build_cdec_manager():
     return mgr
 
 
+def make_cdec_app():
+    """App factory: serve a loading shell now, build the explorer after connect.
+
+    Nothing is stored per request, and the manager's data work runs in a worker
+    thread (see :mod:`dvue.deferred`).  There is no in-memory session registry:
+    reusing a page built for another Document is unsafe under Panel 1.11, and an
+    entry per cookie-less Azure ping would leak a whole dashboard each.
+    """
+    import cartopy.crs as ccrs
+    from dvue.dataui import DataUI
+    from dvue.deferred import serve_shell_first
+
+    def build_ui(manager):
+        return DataUI(
+            manager,
+            crs=ccrs.PlateCarree(),
+            station_id_column="ID",
+            initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
+        )
+
+    serve_shell_first(
+        "CDEC Map Explorer",
+        build_cdec_manager,
+        build_ui,
+        prepare_message="Loading saved CDEC station and sensor metadata...",
+        build_message="Building the station table, map, and plot controls...",
+    )
+
+
 # ---------------------------------------------------------------------------
 # CLI entry-point
 # ---------------------------------------------------------------------------
 
 def main():
-    import cartopy.crs as ccrs
     import panel as pn
-    import panel_material_ui as pmui
-    from dvue.dataui import DataUI
-    from dvue.session_persistence import (
-        install_session_handler,
-        SessionManager,
-    )
+    from dvue.session_persistence import health_patterns, install_session_handler
 
     parser = argparse.ArgumentParser(
         description="CDEC Map Explorer — Panel server",
@@ -173,126 +195,22 @@ def main():
 
     install_session_handler(cookie_name="cdec_user_id")
 
-    session_mgr = SessionManager(
-        cookie_name="cdec_user_id",
-        persist=False,
-    )
-
-    crs_cartopy = ccrs.PlateCarree()
-
-    def make_app():
-        user_id = session_mgr.current_user_id
-        reg_key = session_mgr.make_reg_key(user_id, "cdec")
-        entry = session_mgr.get_entry(reg_key)
-
-        # Serve the outer Page immediately with a loading spinner.  The heavy
-        # build runs inside pn.state.onload so the browser gets the page shell
-        # before any blocking I/O happens.
-        loading_status = pn.pane.Markdown(
-            "**Loading saved CDEC station and sensor metadata...**",
-            sizing_mode="stretch_width",
-            align="center",
-        )
-        main_panel = pn.Column(
-            pn.indicators.LoadingSpinner(value=True, color="primary", size=50),
-            loading_status,
-            sizing_mode="stretch_both",
-            align="center",
-        )
-        sidebar_panel = pn.Column(
-            pn.indicators.LoadingSpinner(value=True, color="primary", size=50),
-        )
-
-        if entry:
-            # Registry hit: reuse the already-built page and DataUI;
-            # only re-register per-Document hooks (they bind to curdoc).
-            logger.info("make_app: registry hit for user %s — reusing session", user_id[:8] if user_id else "anon")
-            template = entry["template"]
-            ui = entry["ui"]
-            stored_main = entry.get("main_panel")
-            if stored_main is not None:
-                stored_main.loading = True
-
-            def _reattach():
-                try:
-                    ui.setup_location_sync()
-                    ui.setup_url_sync()
-                finally:
-                    if stored_main is not None:
-                        stored_main.loading = False
-
-            pn.state.onload(_reattach)
-            template.servable()
-            return
-
-        logger.info("make_app: new session for user %s — building manager …", user_id[:8] if user_id else "anon")
-        template = pmui.Page(
-            title="CDEC Map Explorer",
-            sidebar=[sidebar_panel],
-            main=[main_panel],
-            sidebar_width=400,
-            sidebar_open=False,
-            sidebar_variant="auto",
-        )
-
-        async def _load_app():
-            try:
-                await asyncio.sleep(0)
-                loading_status.object = (
-                    "**Preparing the CDEC catalog, map, and time-range controls...**"
-                )
-                await asyncio.sleep(0)
-                mgr = build_cdec_manager()
-                loading_status.object = (
-                    "**Building the station table, map, and plot controls...**"
-                )
-                await asyncio.sleep(0)
-                ui = DataUI(
-                    mgr,
-                    crs=crs_cartopy,
-                    station_id_column="ID",
-                    initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
-                )
-                ui_page = ui.create_view(title="CDEC Map Explorer")
-
-                # Move the built content into the served Page.  The About /
-                # Disclaimer dialog lives in ui_page.main, so it moves along
-                # with it and the header buttons keep working.  Empty the inner
-                # page so the same models are not owned by two components.
-                sidebar_panel.objects = list(ui_page.sidebar)
-                main_panel.objects = list(ui_page.main)
-                template.header = list(ui_page.header)
-                ui_page.sidebar, ui_page.main, ui_page.header = [], [], []
-
-                if user_id:
-                    session_mgr.set_entry(reg_key, {
-                        "template": template, "ui": ui,
-                        "main_panel": main_panel,
-                    })
-
-            except Exception:
-                import traceback
-                logger.error("_load_app failed:\n%s", traceback.format_exc())
-                main_panel.objects = [
-                    pn.pane.Markdown("## Error loading application\n\nCheck the server logs.")
-                ]
-
-        pn.state.onload(_load_app)
-        template.servable()
-
     pn.serve(
-        {"cdec-map-explorer": make_app},
+        {"cdec-map-explorer": make_cdec_app},
+        # /health is a plain Tornado route (no session); point the Azure health
+        # check path at it so pings never build the app.
+        extra_patterns=health_patterns("/health"),
         port=args.port,
         address=args.address,
         allow_websocket_origin=["*"],
         show=not args.no_show,
         keep_alive=30000,
         # Bounded (not Bokeh's 15s default, but not unbounded either): every
-        # cookie-less GET / (Azure Always-On ping, health check) spins up a
-        # full heavy CDECDataUIManager session via SessionManager that never
-        # reconnects. A huge value here let those orphaned sessions
-        # accumulate forever, leaking memory until the container was
-        # OOM-restarted -- killing every real user's connection at once.
+        # cookie-less GET / that gets past the platform-ping short-circuit
+        # creates a (cheap) shell session that never reconnects. A huge value
+        # here let orphaned sessions accumulate forever, leaking memory until
+        # the container was OOM-restarted -- killing every real user's
+        # connection at once.
         unused_session_lifetime_milliseconds=1_800_000,
         # Bokeh's default (300s) expires the reconnect token after a few
         # minutes idle; the browser's automatic reconnect then fails
