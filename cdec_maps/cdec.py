@@ -34,7 +34,7 @@ TAIL_STALE_AFTER = {
 }
 # After a tail request, do not ask CDEC again for the same series for this long
 # (a station that stopped reporting would otherwise be re-requested on every plot).
-TAIL_RETRY_SECONDS = 900
+TAIL_RETRY_SECONDS = 300
 _tail_attempts = {}
 
 
