@@ -105,6 +105,8 @@ param(
     [int]$SasExpiryMinutes = 30,
     [string]$HealthCheckPath = "/health",
     [string]$ReadyPath = "/health",
+    # / only redirects to the app route, so warm the app route itself
+    [string]$PingPath = "/cdec-map-explorer",
     [int]$WarmUpTimeoutMinutes = 15,
     [switch]$SkipWarmUp,
     [switch]$WhatIf
@@ -290,8 +292,8 @@ function Wait-ForWarmUp {
 
 function Invoke-WarmUpPing {
     # A browser-style request to the root page, end to end through the app.
-    $r = Invoke-Probe "/" "Mozilla/5.0 (deploy warm-up ping)"
-    Write-Host ("==> Warm-up ping GET / -> HTTP {0} in {1:N1}s" -f $r.Code, $r.Seconds) -ForegroundColor Green
+    $r = Invoke-Probe $PingPath "Mozilla/5.0 (deploy warm-up ping)"
+    Write-Host ("==> Warm-up ping GET {0} -> HTTP {1} in {2:N1}s" -f $PingPath, $r.Code, $r.Seconds) -ForegroundColor Green
     if ($r.Code -ne 200) { throw "Warm-up ping returned HTTP $($r.Code)." }
 }
 
