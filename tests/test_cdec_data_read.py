@@ -12,6 +12,15 @@ import pytest
 import pandas as pd
 
 
+@pytest.fixture
+def fixed_now(monkeypatch):
+    """Pin the clock the cache freshness rules use, and forget earlier tail attempts."""
+    monkeypatch.setattr(cdec, "_now", lambda: pd.Timestamp("2026-12-03 13:00"))
+    cdec._tail_attempts.clear()
+    yield
+    cdec._tail_attempts.clear()
+
+
 def test_read_simple():
     c = cdec.Reader()
     df = c.read_station_data('FPT', '1', 'H', '2020-01-01', '2020-02-01')
@@ -190,7 +199,7 @@ def test_monthly_reader_uses_one_bounded_exact_range_request(tmp_path):
     assert data.index.tolist() == [pd.Timestamp("2026-02-01")]
 
 
-def test_cache_gap_uses_exact_range_instead_of_full_year(tmp_path, monkeypatch):
+def test_cache_gap_uses_exact_range_instead_of_full_year(tmp_path, monkeypatch, fixed_now):
     reader = cdec.Reader(dbase_dir=str(tmp_path))
     cached = pd.DataFrame(
         {"VALUE": [1.0, 2.0]},
@@ -259,11 +268,11 @@ def test_cached_window_uses_parquet_predicate(tmp_path, monkeypatch):
     )
 
 
-def test_cached_data_survives_failed_tail_refresh(tmp_path, monkeypatch):
+def test_cached_data_survives_failed_tail_refresh(tmp_path, monkeypatch, fixed_now):
     reader = cdec.Reader(dbase_dir=str(tmp_path))
     cached = pd.DataFrame(
         {"VALUE": [1.0, 2.0]},
-        index=pd.to_datetime(["2026-11-01 00:00", "2026-11-02 00:00"]),
+        index=pd.to_datetime(["2026-08-01 00:00", "2026-09-01 00:00"]),
     )
     reader.save_to_db(cached, "PRM", "82", "M")
     monkeypatch.setattr(
@@ -275,11 +284,99 @@ def test_cached_data_survives_failed_tail_refresh(tmp_path, monkeypatch):
     )
 
     data = reader.read_station_data(
-        "PRM", "82", "M", "2026-10-21", "2026-11-25"
+        "PRM", "82", "M", "2026-08-01", "2026-11-25"
     )
 
-    assert data.index.min() == pd.Timestamp("2026-11-01")
-    assert data.index.max() == pd.Timestamp("2026-11-02")
+    assert data.index.min() == pd.Timestamp("2026-08-01")
+    assert data.index.max() == pd.Timestamp("2026-09-01")
+
+
+def _padded_series(last_real, pad_until, freq="h"):
+    """A cached series the way old versions saved it: NaN rows after the last real value."""
+    index = pd.date_range("2026-11-01", pad_until, freq=freq)
+    values = [1.0 if t <= pd.Timestamp(last_real) else float("nan") for t in index]
+    frame = pd.DataFrame({"VALUE": values}, index=index)
+    frame.index.name = "DATE TIME"
+    return frame
+
+
+def _fake_fetch(calls, last_real_value_at, freq="h"):
+    """A CDEC stand-in returning real values up to ``last_real_value_at`` and padding after."""
+
+    def fetch(station_id, sensor_number, duration_code, start, end, expand_to_years=True):
+        calls.append((pd.Timestamp(start), pd.Timestamp(end)))
+        index = pd.date_range(pd.Timestamp(start), pd.Timestamp(end) + pd.Timedelta(hours=23), freq=freq)
+        values = [5.0 if t <= pd.Timestamp(last_real_value_at) else float("nan") for t in index]
+        frame = pd.DataFrame({"VALUE": values}, index=index)
+        frame["OBS DATE"] = frame.index
+        return frame, (2026, 2027)
+
+    return fetch
+
+
+def test_padded_cache_is_refreshed_from_its_last_real_value(tmp_path, monkeypatch, fixed_now):
+    # The FPT flow bug: NaN padding to 12-12 hid that real data stopped on 11-20.
+    reader = cdec.Reader(dbase_dir=str(tmp_path))
+    reader.save_to_db(_padded_series("2026-11-20 06:00", "2026-12-12 23:00"), "FPT", "20", "H")
+    calls = []
+    monkeypatch.setattr(reader, "read_station_data_using_dask", _fake_fetch(calls, "2026-12-03 12:00"))
+
+    data = reader.read_station_data("FPT", "20", "H", "2026-11-15", "2026-12-31")
+
+    assert len(calls) == 1
+    assert calls[0][0] == pd.Timestamp("2026-11-20 06:00")  # from the last real value, not the pad
+    assert calls[0][1].normalize() == pd.Timestamp("2026-12-03")  # a future end is clamped to today
+    assert data["VALUE"].last_valid_index() == pd.Timestamp("2026-12-03 12:00")
+    saved = reader.load_from_db("FPT", "20", "H")
+    assert saved["VALUE"].last_valid_index() == saved.index.max()  # no padding is stored
+
+
+def test_fresh_cache_is_served_without_any_cdec_request(tmp_path, monkeypatch, fixed_now):
+    reader = cdec.Reader(dbase_dir=str(tmp_path))
+    reader.save_to_db(_padded_series("2026-12-03 12:00", "2026-12-03 12:00"), "FPT", "20", "H")
+    monkeypatch.setattr(
+        reader,
+        "read_station_data_using_dask",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("fresh data must not be re-requested")),
+    )
+    monkeypatch.setattr(
+        reader, "load_from_db",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("only the window may be read")),
+    )
+
+    # The default plot window ends on Dec 31, well after the cache end.
+    data = reader.read_station_data("FPT", "20", "H", "2026-11-15", "2026-12-31")
+
+    assert data.index.max() == pd.Timestamp("2026-12-03 12:00")
+
+
+def test_series_that_stopped_reporting_is_not_requested_on_every_read(tmp_path, monkeypatch, fixed_now):
+    reader = cdec.Reader(dbase_dir=str(tmp_path))
+    reader.save_to_db(_padded_series("2026-11-10 00:00", "2026-11-10 00:00"), "OLD", "1", "H")
+    calls = []
+
+    def nothing_new(*args, **kwargs):
+        calls.append(args)
+        raise ValueError("Failed to retrieve any data")
+
+    monkeypatch.setattr(reader, "read_station_data_using_dask", nothing_new)
+
+    for _ in range(3):
+        data = reader.read_station_data("OLD", "1", "H", "2026-11-01", "2026-12-03")
+
+    assert len(calls) == 1
+    assert data.index.max() == pd.Timestamp("2026-11-10 00:00")
+
+
+def test_padding_from_a_fresh_download_is_not_cached(tmp_path, monkeypatch, fixed_now):
+    reader = cdec.Reader(dbase_dir=str(tmp_path))
+    calls = []
+    monkeypatch.setattr(reader, "read_station_data_using_dask", _fake_fetch(calls, "2026-12-02 06:00"))
+
+    reader.read_station_data("NEW", "20", "H", "2026-11-30", "2026-12-03")
+
+    saved = reader.load_from_db("NEW", "20", "H")
+    assert saved.index.max() == pd.Timestamp("2026-12-02 06:00")
 
 
 def test_event_plot_thins_dense_series():

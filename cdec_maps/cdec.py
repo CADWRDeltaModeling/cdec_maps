@@ -5,6 +5,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 import functools  # Add import for lru_cache
+import time
 from io import StringIO  # Import StringIO at the module level
 import csv
 
@@ -20,6 +21,36 @@ logger.setLevel(logging.INFO)
 
 CDEC_REQUEST_TIMEOUT = (10, 30)
 CDEC_STALE_LOOKBACK_YEARS = 10
+
+# CDEC pads every response with empty rows through the end of the requested
+# range (and the day), so the *last index* of a cached series says nothing about
+# how far real observations go.  The cache end is the last non-null VALUE; a
+# series is stale when that lags the requested end (or now) by more than this.
+TAIL_STALE_AFTER = {
+    "E": pd.Timedelta(hours=2),
+    "H": pd.Timedelta(hours=3),
+    "D": pd.Timedelta(days=2),
+    "M": pd.Timedelta(days=40),
+}
+# After a tail request, do not ask CDEC again for the same series for this long
+# (a station that stopped reporting would otherwise be re-requested on every plot).
+TAIL_RETRY_SECONDS = 900
+_tail_attempts = {}
+
+
+def _now():
+    return pd.Timestamp.now()
+
+
+def trim_trailing_empty(df):
+    """Drop the empty padding rows after the last real observation.
+
+    A frame with no real value at all is returned unchanged.
+    """
+    if df is None or df.empty or "VALUE" not in df.columns:
+        return df
+    last = df["VALUE"].last_valid_index()
+    return df if last is None else df.loc[:last]
 
 CDEC_CSV_COLUMNS = [
     "STATION_ID",
@@ -471,23 +502,55 @@ class Reader(param.Parameterized):
             df, self.build_db_path(station_id, sensor_number, duration_code)
         )
 
+    def _should_refresh_tail(self, key, duration_code, last_valid, etime):
+        """True when real observations lag the requested end (or now) too much.
+
+        ``last_valid`` is the timestamp of the last non-null cached VALUE (or
+        ``None``).  A request for the future only needs data up to now.
+        """
+        tolerance = TAIL_STALE_AFTER.get(duration_code, pd.Timedelta(days=1))
+        target = min(pd.Timestamp(etime), _now())
+        if last_valid is not None and last_valid >= target - tolerance:
+            return False
+        attempted = _tail_attempts.get(key)
+        return attempted is None or time.monotonic() - attempted > TAIL_RETRY_SECONDS
+
     def read_station_data(self, station_id, sensor_number, duration_code, start, end):
-        """ """
+        """Cached data for a window; recent data missing from the cache is requested from CDEC.
+
+        The cache is served as far as it has real observations and only the
+        missing head/tail is fetched (and merged back into the cache).
+        """
         start, end = sort_times(start, end)
         stime = pd.to_datetime(start)
         etime = pd.to_datetime(end)
+        key = (self.dbase_dir, station_id, sensor_number, duration_code)
         try:
             cache_start, cache_end = self.get_db_bounds(
                 station_id, sensor_number, duration_code
             )
-            if stime >= cache_start and etime <= cache_end:
-                return self.load_from_db_window(
-                    station_id, sensor_number, duration_code, stime, etime
-                )
+            if stime >= cache_start:
+                try:
+                    # Predicate pushdown: only the requested window is read.
+                    window = self.load_from_db_window(
+                        station_id, sensor_number, duration_code,
+                        stime, min(etime, cache_end),
+                    )
+                    last_valid = (
+                        window["VALUE"].last_valid_index() if "VALUE" in window else None
+                    )
+                except Exception:
+                    window = None  # fall back to loading the whole cached file
+                if window is not None and not self._should_refresh_tail(
+                    key, duration_code, last_valid, etime
+                ):
+                    return window
             df = self.load_from_db(station_id, sensor_number, duration_code)
         except Exception as e:
             df = None
         if df is not None:
+            # Padding rows saved by earlier versions would hide missing data.
+            df = trim_trailing_empty(df)
             # get the date range from stime to begining of df and from end of df to etime
             # if there is a gap then read from CDEC
             _needs_saving = False
@@ -512,14 +575,19 @@ class Reader(param.Parameterized):
                 else:
                     df = df1.combine_first(df)
                     _needs_saving = True
-            if etime > df.index.max():
+            last_valid = df["VALUE"].last_valid_index() if "VALUE" in df else None
+            if etime > df.index.max() and self._should_refresh_tail(
+                key, duration_code, last_valid, etime
+            ):
+                _tail_attempts[key] = time.monotonic()
+                now = _now()
                 try:
                     df2, _ = self.read_station_data_using_dask(
                         station_id,
                         sensor_number,
                         duration_code,
                         df.index.max(),
-                        end,
+                        end if etime <= now else now,
                         expand_to_years=False,
                     )
                 except Exception as exc:
@@ -534,16 +602,19 @@ class Reader(param.Parameterized):
                     df = df2.combine_first(df)
                     _needs_saving = True
             if _needs_saving:
-                self.save_to_db(df, station_id, sensor_number, duration_code)
+                self.save_to_db(
+                    trim_trailing_empty(df), station_id, sensor_number, duration_code
+                )
         else:
             df, _ = self.read_station_data_using_dask(
                 station_id, sensor_number, duration_code, start, end
             )
-            self.save_to_db(df, station_id, sensor_number, duration_code)
+            self.save_to_db(
+                trim_trailing_empty(df), station_id, sensor_number, duration_code
+            )
         # trim the data down to start to end
         return df.loc[stime:etime]  # doesn't work for non-unique index
         # return df[(df.index >= stime) & (df.index <= etime)]
-
     def read_latest_valid_station_data(
         self,
         station_id,
