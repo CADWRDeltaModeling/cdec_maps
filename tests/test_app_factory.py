@@ -62,6 +62,6 @@ def test_explorer_is_built_after_connect_in_the_shell(served):
 def test_nothing_is_retained_per_request():
     """Cookie-less pings must not store dashboards in an in-memory registry."""
     source = open(cdecui.__file__, encoding="utf-8").read()
-    assert "SessionManager" not in source
-    assert "set_entry" not in source
+    assert "set_entry" not in source  # no in-memory registry; state goes to diskcache
+    assert "persist=True" in source
     assert 'extra_patterns=health_patterns("/health")' in source

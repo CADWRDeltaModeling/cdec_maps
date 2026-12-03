@@ -119,6 +119,23 @@ def build_cdec_manager():
     return mgr
 
 
+_SESSION_MANAGER = None
+
+
+def _session_manager():
+    """The per-process store of each browser's saved UI state (cookie `cdec_user_id`)."""
+    global _SESSION_MANAGER
+    if _SESSION_MANAGER is None:
+        from pathlib import Path
+        from dvue.session_persistence import SessionManager
+
+        _SESSION_MANAGER = SessionManager(
+            cookie_name="cdec_user_id",
+            cache_dir=Path(__file__).parent / ".session_cache",
+            persist=True,
+        )
+    return _SESSION_MANAGER
+
 def make_cdec_app():
     """App factory: serve a loading shell now, build the explorer after connect.
 
@@ -145,6 +162,7 @@ def make_cdec_app():
         build_ui,
         prepare_message="Loading saved CDEC station and sensor metadata...",
         build_message="Building the station table, map, and plot controls...",
+        session=_session_manager(),
     )
 
 
