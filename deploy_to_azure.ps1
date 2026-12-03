@@ -67,6 +67,22 @@
     Perform an azcopy dry run (no data transferred) so you can review what
     would change before actually deploying.
 
+.PARAMETER HealthCheckPath
+    App Service Health check path. When it differs from the current setting it
+    is applied as part of the restart: a config write restarts the app itself, so
+    no separate stop/start follows (one restart per deploy, not two). Use "" to
+    leave the setting alone. Default: /health (liveness; always 200 once up).
+
+.PARAMETER ReadyPath
+    Route polled after a restart until the app reports it is warm. Default:
+    /health.
+
+.PARAMETER WarmUpTimeoutMinutes
+    How long -RestartApp waits for the app to become ready. Default: 15.
+
+.PARAMETER SkipWarmUp
+    Do not wait for readiness or send the final warm-up ping after a restart.
+
 .EXAMPLE
     ./deploy_to_azure.ps1 -WhatIf
     ./deploy_to_azure.ps1 -RestartApp
@@ -87,6 +103,10 @@ param(
     [switch]$CopyFiles = $true,
     [switch]$RestartApp,
     [int]$SasExpiryMinutes = 30,
+    [string]$HealthCheckPath = "/health",
+    [string]$ReadyPath = "/health",
+    [int]$WarmUpTimeoutMinutes = 15,
+    [switch]$SkipWarmUp,
     [switch]$WhatIf
 )
 
@@ -196,12 +216,83 @@ function Copy-RepoFiles {
     }
 }
 
+function Get-AppUrl { "https://$WebAppName.azurewebsites.net" }
+
+function Invoke-Probe {
+    # Returns @{ Code; Body; Seconds }. Code is 0 when the app is unreachable.
+    param([string]$Path, [string]$UserAgent = "deploy-warmup")
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $out = @(& curl.exe -s -m 60 -A $UserAgent -w "`n%{http_code}" "$(Get-AppUrl)$Path" 2>$null)
+    $sw.Stop()
+    $code = 0
+    if ($out.Count -gt 0) { [void][int]::TryParse([string]$out[-1], [ref]$code) }
+    $body = if ($out.Count -gt 1) { ($out[0..($out.Count - 2)] -join "`n") } else { "" }
+    return @{ Code = $code; Body = $body; Seconds = $sw.Elapsed.TotalSeconds }
+}
+
+function Get-BootToken {
+    param([string]$Text)
+    if ($Text -match 'boot=(\d+)') { return $Matches[1] }
+    return $null
+}
+
 function Restart-WebApp {
-    Write-Host "==> Stopping webapp '$WebAppName'..." -ForegroundColor Cyan
-    az webapp stop --name $WebAppName --resource-group $ResourceGroup | Out-Null
-    Write-Host "==> Starting webapp '$WebAppName'..." -ForegroundColor Cyan
-    az webapp start --name $WebAppName --resource-group $ResourceGroup | Out-Null
-    Write-Host "==> Webapp restart complete." -ForegroundColor Green
+    $current = az webapp config show --name $WebAppName --resource-group $ResourceGroup --query healthCheckPath -o tsv
+    if ($HealthCheckPath -and $current -ne $HealthCheckPath) {
+        # A config write restarts the app by itself; stopping/starting as well would
+        # restart it twice and overlap two containers on the shared share.
+        Write-Host "==> Setting health check path '$HealthCheckPath' (was '$current'). This restarts the app, so there is no separate stop/start." -ForegroundColor Cyan
+        $cfg = Join-Path ([System.IO.Path]::GetTempPath()) "healthcheck-$WebAppName.json"
+        Set-Content -LiteralPath $cfg -Value ('{"healthCheckPath": "' + $HealthCheckPath + '"}') -Encoding ascii
+        try {
+            az webapp config set --name $WebAppName --resource-group $ResourceGroup --generic-configurations "@$cfg" | Out-Null
+        }
+        finally { Remove-Item -LiteralPath $cfg -ErrorAction SilentlyContinue }
+    }
+    else {
+        Write-Host "==> Stopping webapp '$WebAppName'..." -ForegroundColor Cyan
+        az webapp stop --name $WebAppName --resource-group $ResourceGroup | Out-Null
+        Write-Host "==> Starting webapp '$WebAppName'..." -ForegroundColor Cyan
+        az webapp start --name $WebAppName --resource-group $ResourceGroup | Out-Null
+    }
+    Write-Host "==> Restart requested." -ForegroundColor Green
+}
+
+function Wait-ForWarmUp {
+    # Poll $ReadyPath until it answers 200 from a *new* process. The old container
+    # can keep answering while the platform swaps, so a 200 only counts once the
+    # boot token changed or an outage was seen since the restart.
+    param([string]$PreviousBoot)
+    $started = Get-Date
+    $deadline = $started.AddMinutes($WarmUpTimeoutMinutes)
+    $sawDown = $false
+    $last = ""
+    Write-Host "==> Waiting for $ReadyPath (up to $WarmUpTimeoutMinutes min)..." -ForegroundColor Cyan
+    while ((Get-Date) -lt $deadline) {
+        $r = Invoke-Probe $ReadyPath
+        $boot = Get-BootToken $r.Body
+        $elapsed = ((Get-Date) - $started).TotalSeconds
+        if ($r.Code -ne 200) { $sawDown = $true }
+        $isNew = ($boot -and $PreviousBoot -and $boot -ne $PreviousBoot) -or ($sawDown -and $r.Code -eq 200) -or (-not $PreviousBoot -and $elapsed -gt 300 -and $r.Code -eq 200)
+        if ($r.Code -eq 200 -and $isNew) {
+            Write-Host ("==> Ready after {0:N0}s: {1}" -f $elapsed, $r.Body.Trim()) -ForegroundColor Green
+            return
+        }
+        if ($r.Body -match '^FAILED') { throw "Warm-up failed: $($r.Body.Trim())" }
+        $state = if ($r.Code -eq 200) { "old instance still answering" }
+                 elseif ($r.Code -eq 0) { "not reachable yet" }
+                 else { "HTTP $($r.Code): $($r.Body.Trim())" }
+        if ($state -ne $last) { Write-Host ("    [{0,4:N0}s] {1}" -f $elapsed, $state) -ForegroundColor DarkGray; $last = $state }
+        Start-Sleep -Seconds 10
+    }
+    throw "Timed out after $WarmUpTimeoutMinutes minutes waiting for $ReadyPath."
+}
+
+function Invoke-WarmUpPing {
+    # A browser-style request to the root page, end to end through the app.
+    $r = Invoke-Probe "/" "Mozilla/5.0 (deploy warm-up ping)"
+    Write-Host ("==> Warm-up ping GET / -> HTTP {0} in {1:N1}s" -f $r.Code, $r.Seconds) -ForegroundColor Green
+    if ($r.Code -ne 200) { throw "Warm-up ping returned HTTP $($r.Code)." }
 }
 
 if ($CopyFiles) {
@@ -209,7 +300,12 @@ if ($CopyFiles) {
     Copy-RepoFiles -SasToken $sasToken
 }
 if ($RestartApp -and -not $WhatIf) {
+    $previousBoot = Get-BootToken (Invoke-Probe "/health").Body
     Restart-WebApp
+    if (-not $SkipWarmUp) {
+        Wait-ForWarmUp -PreviousBoot $previousBoot
+        Invoke-WarmUpPing
+    }
 }
 elseif ($RestartApp -and $WhatIf) {
     Write-Host "==> Skipping webapp restart (-WhatIf)." -ForegroundColor Yellow
