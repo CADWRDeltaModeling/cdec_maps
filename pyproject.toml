@@ -47,6 +47,10 @@ cdec_maps = "cdec_maps.cli:cli"
 [project.entry-points."dvue.plugins"]
 cdec_maps = "cdec_maps.readers:register_readers"
 
+# Appears on dms_datastore_portal's landing page when that package is installed.
+[project.entry-points."dms_datastore_portal.apps"]
+cdec_maps = "cdec_maps.portal:CDEC_APP"
+
 [tool.setuptools_scm]
 write_to = "cdec_maps/_version.py"
 fallback_version = "0.0.0"

@@ -1,4 +1,5 @@
 import param
+import os
 import pandas as pd
 from dask import dataframe as dd
 import requests
@@ -13,6 +14,15 @@ from cdec_maps import build_job
 
 DURATION_MAP = {"(event)": "E", "(daily)": "D", "(monthly)": "M", "(hourly)": "H"}
 DURATION_MAP_INVERTED = {DURATION_MAP[k]: k for k in DURATION_MAP.keys()}
+
+# Where saved CDEC data lives.  Relative to the working directory by default, which
+# suits running from the repository; a host that starts elsewhere (e.g. the portal)
+# sets this variable to an absolute path.
+DBASE_DIR_ENV = "CDEC_MAPS_DBASE_DIR"
+
+
+def default_dbase_dir():
+    return os.environ.get(DBASE_DIR_ENV) or "cdec_db"
 
 import logging
 
@@ -159,9 +169,9 @@ class Reader(param.Parameterized):
     )
     dbase_dir = param.String(default="cdec_db", allow_None=False)
 
-    def __init__(self, cdec_base_url="https://cdec.water.ca.gov", dbase_dir="cdec_db"):
+    def __init__(self, cdec_base_url="https://cdec.water.ca.gov", dbase_dir=None):
         self.cdec_base_url = cdec_base_url
-        self.dbase_dir = dbase_dir
+        self.dbase_dir = dbase_dir if dbase_dir is not None else default_dbase_dir()
         ensure_dir_exists(self.dbase_dir)
 
         # Initialize a session with connection pooling

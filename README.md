@@ -170,6 +170,8 @@ az containerapp job execution list -g dwrbdo_dash_rg -n cdec-cache-build -o tabl
 cdec_maps/
 ├── cdec.py                  # CDEC data reader: fetches & caches data from cdec.water.ca.gov
 ├── cdecuimgr.py             # Main UI manager (CDECDataUIManager) — wires data to dashboard
+├── app.py                   # The app: shared catalog, app factory, portal start-up/ready hooks
+├── portal.py                # AppSpec that registers the app with dms_datastore_portal
 ├── cdec_maps_servable.py    # Panel servable entry point
 ├── maps.py                  # Geospatial utilities (GeoDataFrame conversion, Delta filtering)
 ├── map_selection_display.py # Map widget with clickable station selection
@@ -206,6 +208,19 @@ panel serve cdec.py --address 0.0.0.0 --port 80 --allow-websocket-origin="*"
 See [`run_server.sh`](run_server.sh) for the production startup script.
 
 Set the `CARTO_API_KEY` environment variable (an App Service application setting in production) to a [CARTO basemaps API key](https://carto.com/basemaps/apikey); without it the map tiles show CARTO's "API key required" watermark.
+
+### Inside the DMS Datastore Portal
+
+With [`dms_datastore_portal`](https://github.com/CADWRDeltaModeling/dms_datastore_portal) installed in the same environment, cdec-maps registers itself (entry point group `dms_datastore_portal.apps`, see `cdec_maps/portal.py`) and appears on the portal's landing page, served at `/cdec-map-explorer` with an **All apps** link back. The standalone `cdecui.py` server keeps working unchanged.
+
+The saved data is read from `cdec_db/` in the working directory by default. Elsewhere, set the `CDEC_MAPS_DBASE_DIR` environment variable, or the portal YAML setting:
+
+```yaml
+apps:
+  - path: cdec-map-explorer
+    config:
+      dbase_dir: /home/data/cdec-maps/cdec_db
+```
 
 ---
 
